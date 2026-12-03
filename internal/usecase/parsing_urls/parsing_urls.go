@@ -231,7 +231,11 @@ func (u *Usecase) ParseUrls(
 		context.Background(),
 		results,
 	); err != nil {
-		u.logger.Error("Error creating or updating batch")
+		u.logger.Error("Error creating or updating batch",
+			slog.String("spreadsheet_id", spreadsheetID),
+			slog.String("sheet_name", sheetName),
+			slog.String("err", err.Error()),
+		)
 	}
 
 	if err = u.dataInserter.InsertData(
@@ -357,10 +361,17 @@ func (u *Usecase) ParseUrlsV2(
 		context.Background(),
 		results,
 	); err != nil {
-		u.logger.Error("Error creating or updating batch")
+		u.logger.Error("Error creating or updating batch",
+			slog.String("spreadsheet_id", spreadsheetID),
+			slog.String("sheet_name", sheetName),
+			slog.String("err", err.Error()),
+		)
 	}
 
 	for _, v := range results {
+		if v == nil {
+			continue
+		}
 		if err = u.dataInserter.InsertDataV2(
 			spreadsheetID,
 			sheetName,
@@ -394,13 +405,22 @@ func (u *Usecase) ClipMoneyParseUrl(
 	return result, err
 }
 
+// processBatchUrl парсит пачку URL и возвращает только валидные (не-nil)
+// результаты. Раньше здесь использовался make([]*T, len(urls)) + индексация,
+// из-за чего при continue/ошибке в срезе оставались nil-элементы, которые
+// затем попадали в CreateOrUpdateBatch и вызывали nil pointer dereference.
 func (u *Usecase) processBatchUrl(
 	spreadsheetID string,
 	urls []*models.UrlInfo,
 ) []*models.ResultRowUrl {
-	results := make([]*models.ResultRowUrl, len(urls))
+	results := make([]*models.ResultRowUrl, 0, len(urls))
 
-	for i, url := range urls {
+	for _, url := range urls {
+		if url == nil {
+			u.logger.Warn("Nil url info, skipping")
+			continue
+		}
+
 		var resultRow *models.ResultRowUrl
 		switch models.ParsingTypeByUrl(url.URL) {
 		case models.InstagramParsingType:
@@ -419,11 +439,14 @@ func (u *Usecase) processBatchUrl(
 		}
 
 		if resultRow == nil {
+			u.logger.Warn("Nil result row, skipping",
+				slog.String("url", url.URL),
+			)
 			continue
 		}
 		resultRow.SpreadsheetID = spreadsheetID
 		resultRow.RowIndex = url.RowIndex
-		results[i] = resultRow
+		results = append(results, resultRow)
 	}
 
 	return results
@@ -463,9 +486,12 @@ func (u *Usecase) parseInstagram(url string) *models.ResultRowUrl {
 	resultRow, err := models.ProcessInstagramResponse(data, url, false)
 	if err != nil {
 		u.logger.Error("Error processing instagram response",
+			slog.String("url", url),
 			slog.String("err", err.Error()),
 		)
-		return nil
+		// Раньше здесь возвращался nil, который потом разыменовывался
+		// в CreateOrUpdateBatch и приводил к панике.
+		return models.EmptyResultRow(url)
 	}
 
 	return resultRow
@@ -504,6 +530,13 @@ func (u *Usecase) parseVkClip(url string) *models.ResultRowUrl {
 		return models.EmptyResultRow(url)
 	}
 
+	if result == nil {
+		u.logger.Error("Nil clip info returned",
+			slog.String("url", url),
+		)
+		return models.EmptyResultRow(url)
+	}
+
 	if result.PostID != 0 && result.ErID == "" {
 		postResult, err := u.vkInfoProvider.PostInfo(fmt.Sprintf("%d_%d", ownerID, result.PostID))
 		if err != nil {
@@ -512,9 +545,11 @@ func (u *Usecase) parseVkClip(url string) *models.ResultRowUrl {
 				slog.Int("post_id", result.PostID),
 				slog.String("err", err.Error()),
 			)
+		} else if postResult != nil {
+			// Защита от nil: если PostInfo вернул (nil, nil) или ошибку,
+			// разыменование postResult.ErID дало бы вторую панику.
+			result.ErID = postResult.ErID
 		}
-
-		result.ErID = postResult.ErID
 	}
 
 	return models.ProcessVKClipInfoToResultRow(url, result)
@@ -541,6 +576,13 @@ func (u *Usecase) parseVkWall(url string) *models.ResultRowUrl {
 		return models.EmptyResultRow(url)
 	}
 
+	if result == nil {
+		u.logger.Error("Nil post info returned",
+			slog.String("url", url),
+		)
+		return models.EmptyResultRow(url)
+	}
+
 	return models.ProcessVKClipInfoToResultRow(url, result)
 }
 
@@ -563,6 +605,13 @@ func (u *Usecase) parseYoutubeShort(url string) *models.ResultRowUrl {
 		return models.EmptyResultRow(url)
 	}
 
+	if result == nil {
+		u.logger.Error("Nil youtube short info returned",
+			slog.String("url", url),
+		)
+		return models.EmptyResultRow(url)
+	}
+
 	return result.ToResultRow(url)
 }
 
@@ -577,12 +626,23 @@ func (u *Usecase) ParseTiktokVideo(url string) *models.ResultRowUrl {
 		return models.EmptyResultRow(url)
 	}
 
+	if info == nil {
+		u.logger.Error("Nil tiktok video info returned",
+			slog.String("url", url),
+		)
+		return models.EmptyResultRow(url)
+	}
+
 	result, err := info.Data.ToResultRow(url)
 	if err != nil {
 		u.logger.Error("Error getting tiktok video info",
 			slog.String("url", url),
 			slog.String("err", err.Error()),
 		)
+		return models.EmptyResultRow(url)
+	}
+
+	if result == nil {
 		return models.EmptyResultRow(url)
 	}
 
@@ -594,18 +654,6 @@ func (u *Usecase) GetUniqueUrls(spreadsheetID string) error {
 	if err != nil {
 		return err
 	}
-
-	//var resultRows []*models.ResultRowUrl
-	//for _, url := range urls {
-	//	result, err := u.processUrl(url.URL)
-	//	if err != nil {
-	//		u.logger.Error("Error processing url",
-	//			slog.String("url", url.URL),
-	//			slog.String("err", err.Error()))
-	//	}
-	//
-	//	resultRows = append(resultRows, result)
-	//}
 
 	if err = u.dataInserter.InsertDataWithClear(
 		spreadsheetID,
