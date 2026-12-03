@@ -209,7 +209,7 @@ func (q *Queue) dispatch(
 		"type", req.Type,
 		"is_selected", req.IsSelected,
 	)
-	
+
 	switch req.Type {
 	case TypeURLs:
 		executeUrls(req.IsSelected, req.SheetName, req.SpreadsheetID)
@@ -384,6 +384,10 @@ func (q *Queue) CreateOrUpdateBatch(ctx context.Context, rows []*models.ResultRo
 	// в срез — valkey-go отправляет такой срез одним пайплайном через DoMulti.
 	cmds := make([]valkey.Completed, 0, len(rows)*2)
 	for _, row := range rows {
+		if row == nil {
+			q.logger.Warn("queue: nil row in CreateOrUpdateBatch, skipping")
+			continue
+		}
 		data, err := json.Marshal(row)
 		if err != nil {
 			return fmt.Errorf("marshal row %s: %w", row.URL, err)
